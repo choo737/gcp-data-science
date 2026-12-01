@@ -1,0 +1,679 @@
+name: Terraform Deploy
+
+on:
+  pull_request:
+    paths:
+      - "modules/**"
+      - "sql/**"
+      - "src/**"
+      - "stages/**"
+      - "workflows/**"
+      - ".github/workflows/terraform-deploy.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "modules/**"
+      - "sql/**"
+      - "src/**"
+      - "stages/**"
+      - "workflows/**"
+      - ".github/workflows/terraform-deploy.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target deployment environment
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - uat
+          - prod
+      mode:
+        description: Execution mode (prod uses saved-plan review; dev/uat apply directly)
+        required: false
+        default: plan
+        type: choice
+        options:
+          - plan
+          - apply
+      plan_run_id:
+        description: Saved plan workflow run ID (required when mode=apply for prod)
+        required: false
+        default: ""
+        type: string
+      confirm:
+        description: Confirmation string (DESTROY <env>/<stage> when applying a destroy plan)
+        required: false
+        default: ""
+        type: string
+      domain_name:
+        description: Optional business-unit domain slug for multi-BU state namespacing
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.8.5"
+          terraform_wrapper: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Check formatting, validate stages, and run tests
+        run: |
+          make fmt-check
+          make validate
+          make test
+
+  apply-dev:
+    needs: validate
+    if: |
+      vars.GCP_WIF_PROVIDER != '' && (vars.GCP_DS_WIF_SA != '' || vars.GCP_WIF_SERVICE_ACCOUNT != '' || vars.GCP_SERVICE_ACCOUNT != '') && (vars.GCP_TFSTATE_BUCKET != '' || vars.TF_STATE_BUCKET != '') &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AUTO_DEPLOY_DEV == 'true') || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev'))
+    environment: dev
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DS_WIF_SA || vars.GCP_WIF_SERVICE_ACCOUNT || vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.8.5"
+          terraform_wrapper: false
+
+      - name: Link foundation outputs when configured
+        if: vars.IAC_OUTPUTS_BUCKET != ''
+        env:
+          IAC_OUTPUTS_BUCKET: ${{ vars.IAC_OUTPUTS_BUCKET }}
+          DOMAIN_NAME: ${{ inputs.domain_name || vars.DOMAIN_NAME || '' }}
+        run: |
+          if [[ ! "${IAC_OUTPUTS_BUCKET}" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]]; then
+            echo "Invalid IAC_OUTPUTS_BUCKET" >&2
+            exit 1
+          fi
+          if [ -n "${DOMAIN_NAME}" ]; then
+            if [[ ! "${DOMAIN_NAME}" =~ ^[a-z][a-z0-9-]{0,19}[a-z0-9]$ ]]; then
+              echo "Invalid DOMAIN_NAME" >&2
+              exit 1
+            fi
+            ./scripts/link-stages.sh --env dev --domain-name "${DOMAIN_NAME}" \
+              --from-gcs "gs://${IAC_OUTPUTS_BUCKET}/foundation-outputs.json" \
+              stages/enterprise
+          else
+            ./scripts/link-stages.sh --env dev \
+              --from-gcs "gs://${IAC_OUTPUTS_BUCKET}/foundation-outputs.json" \
+              stages/enterprise
+          fi
+
+      - name: Terraform init and apply (dev)
+        env:
+          TF_STATE_BUCKET: ${{ vars.GCP_TFSTATE_BUCKET || vars.TF_STATE_BUCKET }}
+          IAC_OUTPUTS_BUCKET: ${{ vars.IAC_OUTPUTS_BUCKET }}
+          DOMAIN_NAME: ${{ inputs.domain_name || vars.DOMAIN_NAME || '' }}
+        run: |
+          if [[ ! "${TF_STATE_BUCKET}" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]]; then
+            echo "Invalid TF_STATE_BUCKET" >&2
+            exit 1
+          fi
+          if [ -n "${DOMAIN_NAME}" ]; then
+            if [[ ! "${DOMAIN_NAME}" =~ ^[a-z][a-z0-9-]{0,19}[a-z0-9]$ ]]; then
+              echo "Invalid DOMAIN_NAME" >&2
+              exit 1
+            fi
+            BACKEND_PREFIX="data-science/${DOMAIN_NAME}/enterprise/dev"
+          else
+            BACKEND_PREFIX="data-science/enterprise/dev"
+          fi
+          terraform -chdir=stages/enterprise init -reconfigure \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="prefix=${BACKEND_PREFIX}"
+          var_args=()
+          if [ -f stages/enterprise/envs/dev.tfvars ]; then
+            var_args+=("-var-file=envs/dev.tfvars")
+          fi
+          if [ -f stages/enterprise/images.tfvars.json ]; then
+            var_args+=("-var-file=images.tfvars.json")
+          fi
+          terraform -chdir=stages/enterprise apply -auto-approve "${var_args[@]}"
+          cpr_job_name="$(terraform -chdir=stages/enterprise output -raw cpr_deployer_job_name 2>/dev/null || true)"
+          if [ -n "${cpr_job_name}" ]; then
+            deploy_region="$(terraform -chdir=stages/enterprise output -raw region)"
+            ml_ops_project="$(terraform -chdir=stages/enterprise output -raw ml_ops_project_id)"
+            gcloud run jobs execute "${cpr_job_name}" --region "${deploy_region}" --project "${ml_ops_project}" --wait
+            endpoint_id="$(terraform -chdir=stages/enterprise output -raw vertex_endpoint_name 2>/dev/null || true)"
+            scorer_service_name="$(terraform -chdir=stages/enterprise output -raw scorer_service_name 2>/dev/null || true)"
+            if [ -n "${endpoint_id}" ] && [ -n "${scorer_service_name}" ]; then
+              live_psc_ip="$(gcloud ai endpoints describe "${endpoint_id}" --region="${deploy_region}" --project="${ml_ops_project}" --format='value(privateServiceConnectConfig.pscAutomationConfigs[0].ipAddress)' || true)"
+              if [ -n "${live_psc_ip}" ]; then
+                gcloud run services update "${scorer_service_name}" --region="${deploy_region}" --project="${ml_ops_project}" --update-env-vars="VERTEX_PSC_ENDPOINT_IP=${live_psc_ip}" --quiet
+              fi
+            fi
+          fi
+          if [ -n "${IAC_OUTPUTS_BUCKET}" ]; then
+            if [ -n "${DOMAIN_NAME}" ]; then
+              ./scripts/link-stages.sh --env dev --domain-name "${DOMAIN_NAME}" --tfstate-bucket "${TF_STATE_BUCKET}" \
+                --export-gcs "gs://${IAC_OUTPUTS_BUCKET}/data-science/${DOMAIN_NAME}/data-science-outputs.json" \
+                stages/enterprise
+            else
+              ./scripts/link-stages.sh --env dev --tfstate-bucket "${TF_STATE_BUCKET}" \
+                --export-gcs "gs://${IAC_OUTPUTS_BUCKET}/data-science/data-science-outputs.json" \
+                stages/enterprise
+            fi
+          fi
+
+  apply-uat:
+    needs:
+      - validate
+      - apply-dev
+    if: |
+      always() && needs.validate.result == 'success' &&
+      vars.GCP_WIF_PROVIDER != '' && (vars.GCP_DS_WIF_SA != '' || vars.GCP_WIF_SERVICE_ACCOUNT != '' || vars.GCP_SERVICE_ACCOUNT != '') && (vars.GCP_TFSTATE_BUCKET != '' || vars.TF_STATE_BUCKET != '') &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AUTO_PROMOTE_UAT == 'true' && needs.apply-dev.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.environment == 'uat'))
+    environment: uat
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DS_WIF_SA || vars.GCP_WIF_SERVICE_ACCOUNT || vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.8.5"
+          terraform_wrapper: false
+
+      - name: Link foundation outputs when configured
+        if: vars.IAC_OUTPUTS_BUCKET != ''
+        env:
+          IAC_OUTPUTS_BUCKET: ${{ vars.IAC_OUTPUTS_BUCKET }}
+          DOMAIN_NAME: ${{ inputs.domain_name || vars.DOMAIN_NAME || '' }}
+        run: |
+          if [[ ! "${IAC_OUTPUTS_BUCKET}" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]]; then
+            echo "Invalid IAC_OUTPUTS_BUCKET" >&2
+            exit 1
+          fi
+          if [ -n "${DOMAIN_NAME}" ]; then
+            if [[ ! "${DOMAIN_NAME}" =~ ^[a-z][a-z0-9-]{0,19}[a-z0-9]$ ]]; then
+              echo "Invalid DOMAIN_NAME" >&2
+              exit 1
+            fi
+            ./scripts/link-stages.sh --env uat --domain-name "${DOMAIN_NAME}" \
+              --from-gcs "gs://${IAC_OUTPUTS_BUCKET}/foundation-outputs.json" \
+              stages/enterprise
+          else
+            ./scripts/link-stages.sh --env uat \
+              --from-gcs "gs://${IAC_OUTPUTS_BUCKET}/foundation-outputs.json" \
+              stages/enterprise
+          fi
+
+      - name: Terraform init and apply (uat)
+        env:
+          TF_STATE_BUCKET: ${{ vars.GCP_TFSTATE_BUCKET || vars.TF_STATE_BUCKET }}
+          IAC_OUTPUTS_BUCKET: ${{ vars.IAC_OUTPUTS_BUCKET }}
+          DOMAIN_NAME: ${{ inputs.domain_name || vars.DOMAIN_NAME || '' }}
+        run: |
+          if [[ ! "${TF_STATE_BUCKET}" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]]; then
+            echo "Invalid TF_STATE_BUCKET" >&2
+            exit 1
+          fi
+          if [ -n "${DOMAIN_NAME}" ]; then
+            if [[ ! "${DOMAIN_NAME}" =~ ^[a-z][a-z0-9-]{0,19}[a-z0-9]$ ]]; then
+              echo "Invalid DOMAIN_NAME" >&2
+              exit 1
+            fi
+            BACKEND_PREFIX="data-science/${DOMAIN_NAME}/enterprise/uat"
+          else
+            BACKEND_PREFIX="data-science/enterprise/uat"
+          fi
+          terraform -chdir=stages/enterprise init -reconfigure \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="prefix=${BACKEND_PREFIX}"
+          var_args=()
+          if [ -f stages/enterprise/envs/uat.tfvars ]; then
+            var_args+=("-var-file=envs/uat.tfvars")
+          fi
+          if [ -f stages/enterprise/images.tfvars.json ]; then
+            var_args+=("-var-file=images.tfvars.json")
+          fi
+          terraform -chdir=stages/enterprise apply -auto-approve "${var_args[@]}"
+          cpr_job_name="$(terraform -chdir=stages/enterprise output -raw cpr_deployer_job_name 2>/dev/null || true)"
+          if [ -n "${cpr_job_name}" ]; then
+            deploy_region="$(terraform -chdir=stages/enterprise output -raw region)"
+            ml_ops_project="$(terraform -chdir=stages/enterprise output -raw ml_ops_project_id)"
+            gcloud run jobs execute "${cpr_job_name}" --region "${deploy_region}" --project "${ml_ops_project}" --wait
+            endpoint_id="$(terraform -chdir=stages/enterprise output -raw vertex_endpoint_name 2>/dev/null || true)"
+            scorer_service_name="$(terraform -chdir=stages/enterprise output -raw scorer_service_name 2>/dev/null || true)"
+            if [ -n "${endpoint_id}" ] && [ -n "${scorer_service_name}" ]; then
+              live_psc_ip="$(gcloud ai endpoints describe "${endpoint_id}" --region="${deploy_region}" --project="${ml_ops_project}" --format='value(privateServiceConnectConfig.pscAutomationConfigs[0].ipAddress)' || true)"
+              if [ -n "${live_psc_ip}" ]; then
+                gcloud run services update "${scorer_service_name}" --region="${deploy_region}" --project="${ml_ops_project}" --update-env-vars="VERTEX_PSC_ENDPOINT_IP=${live_psc_ip}" --quiet
+              fi
+            fi
+          fi
+          if [ -n "${IAC_OUTPUTS_BUCKET}" ]; then
+            if [ -n "${DOMAIN_NAME}" ]; then
+              ./scripts/link-stages.sh --env uat --domain-name "${DOMAIN_NAME}" --tfstate-bucket "${TF_STATE_BUCKET}" \
+                --export-gcs "gs://${IAC_OUTPUTS_BUCKET}/data-science/${DOMAIN_NAME}/data-science-outputs.json" \
+                stages/enterprise
+            else
+              ./scripts/link-stages.sh --env uat --tfstate-bucket "${TF_STATE_BUCKET}" \
+                --export-gcs "gs://${IAC_OUTPUTS_BUCKET}/data-science/data-science-outputs.json" \
+                stages/enterprise
+            fi
+          fi
+
+  plan-prod:
+    needs: validate
+    if: |
+      needs.validate.result == 'success' &&
+      vars.GCP_WIF_PROVIDER != '' && (vars.GCP_DS_WIF_SA != '' || vars.GCP_WIF_SERVICE_ACCOUNT != '' || vars.GCP_SERVICE_ACCOUNT != '') && (vars.GCP_TFSTATE_BUCKET != '' || vars.TF_STATE_BUCKET != '') &&
+      github.event_name == 'workflow_dispatch' && inputs.environment == 'prod' && inputs.mode == 'plan'
+    environment: prod
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DS_WIF_SA || vars.GCP_WIF_SERVICE_ACCOUNT || vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.8.5"
+          terraform_wrapper: false
+
+      - name: Link foundation outputs when configured
+        if: vars.IAC_OUTPUTS_BUCKET != ''
+        env:
+          IAC_OUTPUTS_BUCKET: ${{ vars.IAC_OUTPUTS_BUCKET }}
+          DOMAIN_NAME: ${{ inputs.domain_name || vars.DOMAIN_NAME || '' }}
+        run: |
+          if [[ ! "${IAC_OUTPUTS_BUCKET}" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]]; then
+            echo "Invalid IAC_OUTPUTS_BUCKET" >&2
+            exit 1
+          fi
+          if [ -n "${DOMAIN_NAME}" ]; then
+            if [[ ! "${DOMAIN_NAME}" =~ ^[a-z][a-z0-9-]{0,19}[a-z0-9]$ ]]; then
+              echo "Invalid DOMAIN_NAME" >&2
+              exit 1
+            fi
+            ./scripts/link-stages.sh --env prod --domain-name "${DOMAIN_NAME}" \
+              --from-gcs "gs://${IAC_OUTPUTS_BUCKET}/foundation-outputs.json" \
+              stages/enterprise
+          else
+            ./scripts/link-stages.sh --env prod \
+              --from-gcs "gs://${IAC_OUTPUTS_BUCKET}/foundation-outputs.json" \
+              stages/enterprise
+          fi
+
+      - name: Terraform init and save plan (prod)
+        env:
+          TF_STATE_BUCKET: ${{ vars.GCP_TFSTATE_BUCKET || vars.TF_STATE_BUCKET }}
+          DOMAIN_NAME: ${{ inputs.domain_name || vars.DOMAIN_NAME || '' }}
+        run: |
+          if [[ ! "${TF_STATE_BUCKET}" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]]; then
+            echo "Invalid TF_STATE_BUCKET" >&2
+            exit 1
+          fi
+          if [ -n "${DOMAIN_NAME}" ]; then
+            if [[ ! "${DOMAIN_NAME}" =~ ^[a-z][a-z0-9-]{0,19}[a-z0-9]$ ]]; then
+              echo "Invalid DOMAIN_NAME" >&2
+              exit 1
+            fi
+            BACKEND_PREFIX="data-science/${DOMAIN_NAME}/enterprise/prod"
+          else
+            BACKEND_PREFIX="data-science/enterprise/prod"
+          fi
+          terraform -chdir=stages/enterprise init -reconfigure \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="prefix=${BACKEND_PREFIX}"
+          plan_dir="${RUNNER_TEMP}/tfplan"
+          mkdir -p "${plan_dir}"
+          var_args=()
+          if [ -f stages/enterprise/envs/prod.tfvars ]; then
+            var_args+=("-var-file=envs/prod.tfvars")
+          fi
+          if [ -f stages/enterprise/images.tfvars.json ]; then
+            var_args+=("-var-file=images.tfvars.json")
+          fi
+          terraform -chdir=stages/enterprise plan -input=false "${var_args[@]}" -out="${plan_dir}/plan.tfplan"
+          terraform -chdir=stages/enterprise show -no-color "${plan_dir}/plan.tfplan" > "${plan_dir}/plan.txt"
+          terraform -chdir=stages/enterprise show -json "${plan_dir}/plan.tfplan" > "${RUNNER_TEMP}/plan.json"
+          PLAN_DIR="${plan_dir}" PLAN_JSON="${RUNNER_TEMP}/plan.json" python3 - << 'EOF'
+          import datetime
+          import json
+          import os
+          from pathlib import Path
+
+          plan_dir = Path(os.environ["PLAN_DIR"])
+          plan_text = (plan_dir / "plan.txt").read_text(encoding="utf-8")
+          plan_json = json.loads(Path(os.environ["PLAN_JSON"]).read_text(encoding="utf-8"))
+          adds = 0
+          changes = 0
+          deletes = 0
+          for rc in plan_json.get("resource_changes") or []:
+              actions = (rc.get("change") or {}).get("actions") or []
+              if "create" in actions:
+                  adds += 1
+              if "update" in actions:
+                  changes += 1
+              if "delete" in actions:
+                  deletes += 1
+
+          meta = {
+              "repo": os.environ["GITHUB_REPOSITORY"],
+              "env": "prod",
+              "stage": "enterprise",
+              "sha": os.environ["GITHUB_SHA"],
+              "actor": os.environ["GITHUB_ACTOR"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "destroy": deletes > 0,
+              "delete_count": deletes,
+              "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          (plan_dir / "plan-meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+          lines = plan_text.splitlines()
+          excerpt = "\n".join(lines[:300])
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("### Terraform Plan Summary (`prod/enterprise`)\n\n")
+                  fh.write(f"- Add: `{adds}`\n- Change: `{changes}`\n- Delete: `{deletes}`\n")
+                  fh.write(f"- Plan Run ID: `{os.environ['GITHUB_RUN_ID']}`\n\n")
+                  fh.write("```text\n")
+                  fh.write(excerpt + "\n")
+                  fh.write("```\n")
+          EOF
+
+      - name: Upload saved plan artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tfplan-prod-enterprise
+          path: ${{ runner.temp }}/tfplan
+          retention-days: 3
+          if-no-files-found: error
+
+  promotion-guard-prod:
+    needs: validate
+    if: |
+      needs.validate.result == 'success' &&
+      vars.GCP_WIF_PROVIDER != '' && (vars.GCP_DS_WIF_SA != '' || vars.GCP_WIF_SERVICE_ACCOUNT != '' || vars.GCP_SERVICE_ACCOUNT != '') && (vars.GCP_TFSTATE_BUCKET != '' || vars.TF_STATE_BUCKET != '') &&
+      github.event_name == 'workflow_dispatch' && inputs.environment == 'prod' && inputs.mode == 'apply'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    outputs:
+      plan_sha: ${{ steps.verify_plan.outputs.plan_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate plan_run_id input
+        env:
+          PLAN_RUN_ID: ${{ inputs.plan_run_id }}
+        run: |
+          if [[ ! "${PLAN_RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::error::plan_run_id is required when mode=apply (got '${PLAN_RUN_ID}')." >&2
+            exit 1
+          fi
+
+      - name: Download saved plan artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tfplan-prod-enterprise
+          run-id: ${{ inputs.plan_run_id }}
+          path: ${{ runner.temp }}/tfplan
+          github-token: ${{ github.token }}
+
+      - name: Verify saved plan run
+        id: verify_plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RUN_ID: ${{ inputs.plan_run_id }}
+          CONFIRM_INPUT: ${{ inputs.confirm }}
+          TWO_PERSON_ENVS: ${{ vars.TWO_PERSON_ENVS || 'shared,prod' }}
+          PROD_APPROVERS: ${{ vars.PROD_APPROVERS || '' }}
+        run: |
+          ./scripts/ci/verify-plan-run.sh \
+            --run-id "${PLAN_RUN_ID}" \
+            --env prod \
+            --stage enterprise \
+            --meta "${RUNNER_TEMP}/tfplan/plan-meta.json" \
+            --actor "${GITHUB_ACTOR}" \
+            --two-person-envs "${TWO_PERSON_ENVS}" \
+            --prod-approvers "${PROD_APPROVERS}" \
+            --confirm "${CONFIRM_INPUT}"
+
+      - name: Verify uat promotion guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_SHA: ${{ steps.verify_plan.outputs.plan_sha }}
+        run: ./scripts/ci/promotion-guard.sh uat "${PLAN_SHA}"
+
+  model-validator-gate:
+    needs:
+      - validate
+      - promotion-guard-prod
+    if: |
+      needs.validate.result == 'success' && needs.promotion-guard-prod.result == 'success' &&
+      vars.GCP_WIF_PROVIDER != '' && (vars.GCP_DS_WIF_SA != '' || vars.GCP_WIF_SERVICE_ACCOUNT != '' || vars.GCP_SERVICE_ACCOUNT != '') && (vars.GCP_TFSTATE_BUCKET != '' || vars.TF_STATE_BUCKET != '') &&
+      github.event_name == 'workflow_dispatch' && inputs.environment == 'prod' && inputs.mode == 'apply'
+    environment: model-validator
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.promotion-guard-prod.outputs.plan_sha }}
+
+      - name: Authenticate to Google Cloud via WIF
+        if: startsWith(vars.MRM_EVAL_INPUT_JSON, 'gs://')
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DS_WIF_SA || vars.GCP_WIF_SERVICE_ACCOUNT || vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        if: startsWith(vars.MRM_EVAL_INPUT_JSON, 'gs://')
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Run MRM validation suite
+        env:
+          MRM_EVAL_INPUT_JSON: ${{ vars.MRM_EVAL_INPUT_JSON || '' }}
+          ALLOW_INFRA_ONLY_PROD_APPLY: ${{ vars.ALLOW_INFRA_ONLY_PROD_APPLY || 'false' }}
+        run: |
+          python3 -m unittest discover -s tests -v
+          if [[ "${MRM_EVAL_INPUT_JSON}" == gs://* ]]; then
+            gcloud storage cp "${MRM_EVAL_INPUT_JSON}" /tmp/mrm_eval_input.json
+            python3 -m src.mrm_validation.evaluate_gate --input-json /tmp/mrm_eval_input.json --output-card model_card.json
+          elif [ -n "${MRM_EVAL_INPUT_JSON}" ] && [ -f "${MRM_EVAL_INPUT_JSON}" ]; then
+            python3 -m src.mrm_validation.evaluate_gate --input-json "${MRM_EVAL_INPUT_JSON}" --output-card model_card.json
+          elif [ "${ALLOW_INFRA_ONLY_PROD_APPLY}" = "true" ]; then
+            echo "ALLOW_INFRA_ONLY_PROD_APPLY=true; skipping model_card gate for infra-only prod apply."
+          else
+            echo "ERROR: MRM_EVAL_INPUT_JSON is missing or unreadable; prod apply blocked (fail-closed)." >&2
+            exit 1
+          fi
+
+  apply-prod:
+    needs:
+      - validate
+      - promotion-guard-prod
+      - model-validator-gate
+    if: |
+      needs.validate.result == 'success' && needs.promotion-guard-prod.result == 'success' && needs.model-validator-gate.result == 'success' &&
+      vars.GCP_WIF_PROVIDER != '' && (vars.GCP_DS_WIF_SA != '' || vars.GCP_WIF_SERVICE_ACCOUNT != '' || vars.GCP_SERVICE_ACCOUNT != '') && (vars.GCP_TFSTATE_BUCKET != '' || vars.TF_STATE_BUCKET != '') &&
+      github.event_name == 'workflow_dispatch' && inputs.environment == 'prod' && inputs.mode == 'apply'
+    environment: prod
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+      deployments: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download saved plan artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tfplan-prod-enterprise
+          run-id: ${{ inputs.plan_run_id }}
+          path: ${{ runner.temp }}/tfplan
+          github-token: ${{ github.token }}
+
+      - name: Re-verify saved plan run
+        id: verify_plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RUN_ID: ${{ inputs.plan_run_id }}
+          CONFIRM_INPUT: ${{ inputs.confirm }}
+          TWO_PERSON_ENVS: ${{ vars.TWO_PERSON_ENVS || 'shared,prod' }}
+          PROD_APPROVERS: ${{ vars.PROD_APPROVERS || '' }}
+        run: |
+          ./scripts/ci/verify-plan-run.sh \
+            --run-id "${PLAN_RUN_ID}" \
+            --env prod \
+            --stage enterprise \
+            --meta "${RUNNER_TEMP}/tfplan/plan-meta.json" \
+            --actor "${GITHUB_ACTOR}" \
+            --two-person-envs "${TWO_PERSON_ENVS}" \
+            --prod-approvers "${PROD_APPROVERS}" \
+            --confirm "${CONFIRM_INPUT}"
+
+      - name: Re-verify uat promotion guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_SHA: ${{ steps.verify_plan.outputs.plan_sha }}
+        run: ./scripts/ci/promotion-guard.sh uat "${PLAN_SHA}"
+
+      - name: Check out planned commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.verify_plan.outputs.plan_sha }}
+
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DS_WIF_SA || vars.GCP_WIF_SERVICE_ACCOUNT || vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.8.5"
+          terraform_wrapper: false
+
+      - name: Terraform init and apply saved plan (prod)
+        env:
+          TF_STATE_BUCKET: ${{ vars.GCP_TFSTATE_BUCKET || vars.TF_STATE_BUCKET }}
+          IAC_OUTPUTS_BUCKET: ${{ vars.IAC_OUTPUTS_BUCKET }}
+          DOMAIN_NAME: ${{ inputs.domain_name || vars.DOMAIN_NAME || '' }}
+        run: |
+          if [[ ! "${TF_STATE_BUCKET}" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]]; then
+            echo "Invalid TF_STATE_BUCKET" >&2
+            exit 1
+          fi
+          if [ -n "${DOMAIN_NAME}" ]; then
+            if [[ ! "${DOMAIN_NAME}" =~ ^[a-z][a-z0-9-]{0,19}[a-z0-9]$ ]]; then
+              echo "Invalid DOMAIN_NAME" >&2
+              exit 1
+            fi
+            BACKEND_PREFIX="data-science/${DOMAIN_NAME}/enterprise/prod"
+          else
+            BACKEND_PREFIX="data-science/enterprise/prod"
+          fi
+          terraform -chdir=stages/enterprise init -reconfigure \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="prefix=${BACKEND_PREFIX}"
+          terraform -chdir=stages/enterprise apply -input=false "${RUNNER_TEMP}/tfplan/plan.tfplan"
+          cpr_job_name="$(terraform -chdir=stages/enterprise output -raw cpr_deployer_job_name 2>/dev/null || true)"
+          if [ -n "${cpr_job_name}" ]; then
+            deploy_region="$(terraform -chdir=stages/enterprise output -raw region)"
+            ml_ops_project="$(terraform -chdir=stages/enterprise output -raw ml_ops_project_id)"
+            gcloud run jobs execute "${cpr_job_name}" --region "${deploy_region}" --project "${ml_ops_project}" --wait
+            endpoint_id="$(terraform -chdir=stages/enterprise output -raw vertex_endpoint_name 2>/dev/null || true)"
+            scorer_service_name="$(terraform -chdir=stages/enterprise output -raw scorer_service_name 2>/dev/null || true)"
+            if [ -n "${endpoint_id}" ] && [ -n "${scorer_service_name}" ]; then
+              live_psc_ip="$(gcloud ai endpoints describe "${endpoint_id}" --region="${deploy_region}" --project="${ml_ops_project}" --format='value(privateServiceConnectConfig.pscAutomationConfigs[0].ipAddress)' || true)"
+              if [ -n "${live_psc_ip}" ]; then
+                gcloud run services update "${scorer_service_name}" --region="${deploy_region}" --project="${ml_ops_project}" --update-env-vars="VERTEX_PSC_ENDPOINT_IP=${live_psc_ip}" --quiet
+              fi
+            fi
+          fi
+          if [ -n "${IAC_OUTPUTS_BUCKET}" ]; then
+            if [ -n "${DOMAIN_NAME}" ]; then
+              ./scripts/link-stages.sh --env prod --domain-name "${DOMAIN_NAME}" --tfstate-bucket "${TF_STATE_BUCKET}" \
+                --export-gcs "gs://${IAC_OUTPUTS_BUCKET}/data-science/${DOMAIN_NAME}/data-science-outputs.json" \
+                stages/enterprise
+            else
+              ./scripts/link-stages.sh --env prod --tfstate-bucket "${TF_STATE_BUCKET}" \
+                --export-gcs "gs://${IAC_OUTPUTS_BUCKET}/data-science/data-science-outputs.json" \
+                stages/enterprise
+            fi
+          fi
