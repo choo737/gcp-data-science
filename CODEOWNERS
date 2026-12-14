@@ -1,0 +1,12 @@
+# Default platform and model risk reviewers for regulated data science assets.
+# Replace @example-org/* and @choo737 with real GitHub teams on Day 0.
+# @choo737 stays on every rule so the public template always has a valid owner.
+* @choo737
+/modules/ds/ @choo737 @example-org/ml-platform-leads
+/sql/ @choo737 @example-org/data-science-leads
+/src/cpr_treeshap/ @choo737 @example-org/ml-engineering-leads
+/src/scorer_service/ @choo737 @example-org/ml-platform-leads
+/src/mrm_validation/ @choo737 @example-org/model-risk-validators
+/src/pipelines/ @choo737 @example-org/data-science-leads
+/stages/ @choo737 @example-org/ml-platform-leads
+/workflows/ @choo737 @example-org/ml-platform-leads

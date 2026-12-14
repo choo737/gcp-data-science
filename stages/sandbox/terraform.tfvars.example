@@ -1,0 +1,29 @@
+# ==============================================================================
+# SECTION 1: MUST EDIT (Customer-Specific Inputs)
+# ==============================================================================
+# Replace placeholder IDs inside untracked custom.auto.tfvars, never inside tracked files.
+project_id = "example-sandbox-project"
+region     = "asia-southeast1"
+prefix     = "bqfnd"
+
+# ==============================================================================
+# SECTION 2: OPTIONAL FEATURE TOGGLES & MODEL SERVING (Safe Defaults)
+# ==============================================================================
+create_silver_dataset       = true
+create_ml_audit_dataset     = true
+ds_serving_track            = "bqml_batch"
+enable_online_feature_store = false
+enable_scorer_service       = false
+deploy_cpr_model            = false
+enable_bqml_schedule        = false
+delete_contents_on_destroy  = false
+
+# ==============================================================================
+# SECTION 3: AUTO-LINKED (Populated by scripts/link-stages.sh in 00_linked.auto.tfvars.json — Keep Commented)
+# ==============================================================================
+# Sandbox runs standalone without 00_linked.auto.tfvars.json; keep optional keys commented unless overriding.
+# silver_dataset_id          = ""
+# ml_audit_dataset_id        = ""
+# kms_key_id                 = ""
+# vpc_id                     = ""
+# egress_connector_subnet_id = ""
